@@ -2535,6 +2535,40 @@ func TestSeekPastTheEndSkipsToIt(t *testing.T) {
 	}
 }
 
+// No messages are published: Position reads only the cursor row.
+func TestPositionReturnsWhereAckAndSeekLeftTheCursor(t *testing.T) {
+	pool := setupTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cursor := catbird.Cursor{Name: "where", Patterns: []string{"ev"}}
+	placed := catbird.Cursor{Name: "placed", Patterns: []string{"ev"}}
+	steps := []struct {
+		name   string
+		cursor catbird.Cursor
+		write  func() error
+		want   int64
+	}{
+		{"no row", cursor, func() error { return nil }, 0},
+		{"ack to 5", cursor, func() error { return cursor.Ack(ctx, pool, 5) }, 5},
+		{"ack to 3 after 5", cursor, func() error { return cursor.Ack(ctx, pool, 3) }, 5},
+		{"seek to 2", cursor, func() error { return cursor.Seek(ctx, pool, 2) }, 2},
+		{"seek to 7 with no row", placed, func() error { return placed.Seek(ctx, pool, 7) }, 7},
+	}
+	for _, step := range steps {
+		if err := step.write(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := step.cursor.Position(ctx, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != step.want {
+			t.Fatalf("%s: position %d, want %d", step.name, got, step.want)
+		}
+	}
+}
+
 // The LISTEN connection is hijacked out of the pool, so the pool keeps its full
 // width while a process listens. A one-connection pool is the sharpest form of
 // it: the listener takes the only connection, and everything else — here the

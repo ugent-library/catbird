@@ -75,7 +75,7 @@ Eight files and one migration in the root package, and one package under it:
   a published message as a reader gets it; `Job`, one claimed unit of work as a
   handler is given it, which carries `SetOutput`, `Enqueue`, `EnqueueAfter` and
   `DependencyOutputs` as methods; `Cursor`, a name and the patterns read
-  under it, which carries `Read` and `Ack` as methods and holds no connection
+  under it, which carries `Read`, `Ack`, `Seek` and `Position` as methods and holds no connection
   either; the status objects `JobStatus` and `JobGroupStatus`, which share the
   one `State` enum, and `QueueInfo`, the per-queue counts `Queues` returns; and `Outputs`, recorded results as rows that unmarshal into
   the caller's types with `Scan`, `Get` and `GetAll`.

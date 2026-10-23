@@ -306,8 +306,7 @@ type Cursor struct {
 // The messages Enqueue writes get no position and are never returned:
 // enqueuing a job does not publish it.
 func (c Cursor) Read(ctx context.Context, db Conn, limit int) ([]Message, error) {
-	startSQL := "COALESCE((SELECT last_position FROM cb_cursors WHERE name = $1), 0)"
-	return readMessages(ctx, db, startSQL, c.Name, c.Patterns, limit)
+	return readMessages(ctx, db, cursorPositionSQL, c.Name, c.Patterns, limit)
 }
 
 // Ack moves the cursor to position. The cursor never moves backwards, so a
@@ -339,6 +338,19 @@ func (c Cursor) Seek(ctx context.Context, db Conn, position int64) error {
 	`, c.Name, position)
 	return err
 }
+
+// Position returns the position the cursor was last acked or sought to. A
+// cursor that was never acked or sought returns 0, the position Read starts
+// from.
+func (c Cursor) Position(ctx context.Context, db Conn) (int64, error) {
+	var position int64
+	err := db.QueryRow(ctx, "SELECT "+cursorPositionSQL, c.Name).Scan(&position)
+	return position, err
+}
+
+// cursorPositionSQL selects the position of the cursor named $1, or 0 when the
+// cursor has no row.
+const cursorPositionSQL = "COALESCE((SELECT last_position FROM cb_cursors WHERE name = $1), 0)"
 
 // ReadAfter returns the next messages after position, in position order, for a
 // caller that holds its own position instead of a cursor: a poll endpoint, or

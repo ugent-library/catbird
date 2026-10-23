@@ -120,7 +120,7 @@ func (t *trigger) enqueueNextBatch(ctx context.Context) (int, error) {
 		WITH source AS (
 			SELECT id, position, topic, payload
 			FROM cb_messages
-			WHERE position > COALESCE((SELECT last_position FROM cb_cursors WHERE name = $1), 0)
+			WHERE position > `+cursorPositionSQL+`
 			  AND `+matchSQL+`
 			ORDER BY position ASC
 			LIMIT $2
