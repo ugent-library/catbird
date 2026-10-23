@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/ugent-library/catbird"
 )
 
@@ -72,9 +74,7 @@ func TestConsumeHandlesEachMessageOnceInOrder(t *testing.T) {
 	if batches != 3 {
 		t.Errorf("%d handler calls for %d messages in batches of 50", batches, total)
 	}
-	if n := count(t, pool, "SELECT count(*) FROM cb_cursors WHERE name = 'consumer:indexer' AND last_position = $1 AND claimable_at = '-infinity'", positions[total-1]); n != 1 {
-		t.Errorf("the cursor is not at the last position and released")
-	}
+	waitForCursorReleasedAt(t, pool, positions[total-1])
 }
 
 // A handler error leaves the cursor where it was: the next round hands the
@@ -113,16 +113,13 @@ func TestConsumeRetriesAFailedBatch(t *testing.T) {
 		defer mu.Unlock()
 		return len(calls) >= 2
 	})
-	time.Sleep(200 * time.Millisecond) // let the ack land
 
 	mu.Lock()
 	defer mu.Unlock()
 	if len(calls[0]) != 3 || !slices.Equal(calls[0], calls[1]) {
 		t.Fatalf("the retried batch %v is not the failed one %v", calls[1], calls[0])
 	}
-	if n := count(t, pool, "SELECT count(*) FROM cb_cursors WHERE name = 'consumer:indexer' AND last_position = $1", calls[1][2]); n != 1 {
-		t.Errorf("the cursor did not move past the batch that passed")
-	}
+	waitForCursorReleasedAt(t, pool, calls[1][2])
 }
 
 // The handler's context ends at HandlerTimeout. The batch counts as failed,
@@ -159,10 +156,7 @@ func TestConsumeHandlerTimeoutEndsTheHandler(t *testing.T) {
 		t.Fatal("the handler's context never ended")
 	}
 	waitFor(t, 5*time.Second, "the batch did not come back", func() bool { return calls.Load() >= 2 })
-	time.Sleep(200 * time.Millisecond) // let the ack land
-	if n := count(t, pool, "SELECT count(*) FROM cb_cursors WHERE name = 'consumer:indexer' AND last_position = (SELECT max(position) FROM cb_messages)"); n != 1 {
-		t.Errorf("the cursor did not move past the batch that passed")
-	}
+	waitForCursorReleasedAt(t, pool, 1)
 }
 
 // With HandlerTimeout above ClaimDuration the consumer renews its claim while
@@ -218,9 +212,7 @@ func TestConsumeRenewsTheClaimWhileTheHandlerRuns(t *testing.T) {
 	if strings.Contains(logs.String(), "claim lost") {
 		t.Errorf("a claim was lost:\n%s", logs.String())
 	}
-	if n := count(t, pool, "SELECT count(*) FROM cb_cursors WHERE name = 'consumer:indexer' AND last_position = (SELECT max(position) FROM cb_messages) AND claimable_at = '-infinity'"); n != 1 {
-		t.Errorf("the cursor is not past the batch and released")
-	}
+	waitForCursorReleasedAt(t, pool, 1)
 }
 
 // A renewal that matches no row means the claim is not this process's any
@@ -271,7 +263,7 @@ func TestConsumeCancelsTheHandlerWhenTheClaimIsLost(t *testing.T) {
 		defer mu.Unlock()
 		return len(causes) >= 2
 	})
-	time.Sleep(200 * time.Millisecond) // let the second call's ack land
+	waitForCursorReleasedAt(t, pool, 1)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -280,9 +272,6 @@ func TestConsumeCancelsTheHandlerWhenTheClaimIsLost(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "claim lost during the handler") {
 		t.Errorf("the lost claim was not logged:\n%s", logs.String())
-	}
-	if n := count(t, pool, "SELECT count(*) FROM cb_cursors WHERE name = 'consumer:indexer' AND last_position = (SELECT max(position) FROM cb_messages) AND claimable_at = '-infinity'"); n != 1 {
-		t.Errorf("the cursor is not past the batch and released")
 	}
 }
 
@@ -343,9 +332,7 @@ func TestConsumeTakesOverAnExpiredClaim(t *testing.T) {
 	if !slices.Equal(handled["slow"], handled["fast"]) {
 		t.Errorf("the two processes handled different batches: %v and %v", handled["slow"], handled["fast"])
 	}
-	if n := count(t, pool, "SELECT count(*) FROM cb_cursors WHERE name = 'consumer:indexer' AND last_position = $1 AND claimable_at = '-infinity'", handled["fast"][0]); n != 1 {
-		t.Errorf("the cursor is not past the batch and released")
-	}
+	waitForCursorReleasedAt(t, pool, handled["fast"][0])
 }
 
 // A seek on a cursor a consumer holds takes the claim away: the handler on the
@@ -414,7 +401,7 @@ func TestSeekTakesTheClaimFromARunningConsumer(t *testing.T) {
 		defer mu.Unlock()
 		return len(batches) > 0 && slices.Equal(batches[len(batches)-1], []int64{1, 2, 3})
 	})
-	time.Sleep(200 * time.Millisecond) // let that batch's ack land
+	waitForCursorReleasedAt(t, pool, 3)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -423,9 +410,6 @@ func TestSeekTakesTheClaimFromARunningConsumer(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "claim lost during the handler") {
 		t.Errorf("the lost claim was not logged:\n%s", logs.String())
-	}
-	if n := count(t, pool, "SELECT count(*) FROM cb_cursors WHERE name = 'consumer:indexer' AND last_position = 3 AND claimable_at = '-infinity'"); n != 1 {
-		t.Errorf("the cursor is not past the replayed batch and released")
 	}
 }
 
@@ -492,13 +476,10 @@ func TestSeekRefusesTheAckOfTheBatchItInterrupted(t *testing.T) {
 		defer mu.Unlock()
 		return len(batches) > 0 && slices.Equal(batches[len(batches)-1], []int64{1, 2, 3})
 	})
-	time.Sleep(200 * time.Millisecond) // let that batch's ack land
+	waitForCursorReleasedAt(t, pool, 3)
 
 	if !strings.Contains(logs.String(), "cursor claim lost before the ack") {
 		t.Errorf("the refused ack was not logged:\n%s", logs.String())
-	}
-	if n := count(t, pool, "SELECT count(*) FROM cb_cursors WHERE name = 'consumer:indexer' AND last_position = 3 AND claimable_at = '-infinity'"); n != 1 {
-		t.Errorf("the cursor is not past the replayed batch and released")
 	}
 }
 
@@ -522,6 +503,18 @@ func TestConsumeRefusesBadRegistration(t *testing.T) {
 			register(catbird.New(nil, catbird.Options{}))
 		}()
 	}
+}
+
+// waitForCursorReleasedAt waits until the cursor of the consumer indexer is at
+// position and released. It waits instead of reading the row once because a
+// running consumer claims its cursor on every poll, also when there is nothing
+// to read, and releases it right after. A single read can land between the two
+// and see the claim.
+func waitForCursorReleasedAt(t *testing.T, pool *pgxpool.Pool, position int64) {
+	t.Helper()
+	waitFor(t, 2*time.Second, fmt.Sprintf("the cursor is not at %d and released", position), func() bool {
+		return count(t, pool, "SELECT count(*) FROM cb_cursors WHERE name = 'consumer:indexer' AND last_position = $1 AND claimable_at = '-infinity'", position) == 1
+	})
 }
 
 // lockedBuffer is a bytes.Buffer safe to write from the runtime's goroutines
