@@ -1,6 +1,7 @@
 package catbird
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -126,7 +127,7 @@ type newJob struct {
 // cannot be marshaled fails the attempt that produced it, instead of failing
 // every attempt once its work is already done.
 func (j *Job) SetOutput(v any) error {
-	body, err := json.Marshal(v)
+	body, err := marshalJSONB(v)
 	if err != nil {
 		return err
 	}
@@ -161,7 +162,7 @@ func (j *Job) EnqueueAfter(t *JobType, payload any) {
 }
 
 func (j *Job) record(t *JobType, payload any, dependent bool) {
-	body, err := json.Marshal(payload)
+	body, err := marshalJSONB(payload)
 	if err != nil && j.err == nil {
 		j.err = fmt.Errorf("catbird: job type %s: %w", t.name, err)
 	}
@@ -237,7 +238,7 @@ type EnqueueOptions struct {
 // Publish appends a message to the stream: consumers see it, no worker runs it.
 // Returns the message id, or 0 when deduplicationKey already exists.
 func Publish(ctx context.Context, db Conn, topic string, payload any, deduplicationKey string) (int64, error) {
-	body, err := json.Marshal(payload)
+	body, err := marshalJSONB(payload)
 	if err != nil {
 		return 0, err
 	}
@@ -257,7 +258,7 @@ func Publish(ctx context.Context, db Conn, topic string, payload any, deduplicat
 // BatchMessage is one message for PublishBatch and EnqueueBatch.
 type BatchMessage struct {
 	Topic            string
-	Payload          any    // marshalled to JSON; a json.RawMessage is written as it is
+	Payload          any    // marshalled to JSON; a json.RawMessage is written as the JSON it holds, not as a string
 	DeduplicationKey string // when set, a second message with the same key is not written
 }
 
@@ -503,7 +504,7 @@ func subtreeLikePattern(prefix string) string {
 // deletes with the other messages nothing refers to. The key is free again
 // when the job ends, because the ending deletes the row it is on.
 func Enqueue(ctx context.Context, db Conn, t *JobType, payload any, opts EnqueueOptions) (int64, error) {
-	body, err := json.Marshal(payload)
+	body, err := marshalJSONB(payload)
 	if err != nil {
 		return 0, err
 	}
@@ -727,7 +728,7 @@ func Complete(ctx context.Context, db Conn, job *Job) error {
 // caller can hold one. Every live job of the type in the workflow is given the
 // payload; declaring one gate per type in a workflow is what keeps that to one.
 func Signal(ctx context.Context, db Conn, groupID int64, t *JobType, payload any) error {
-	body, err := json.Marshal(payload)
+	body, err := marshalJSONB(payload)
 	if err != nil {
 		return err
 	}
@@ -1081,7 +1082,7 @@ func batchArrays(msgs []BatchMessage) (topics []string, payloads [][]byte, dedup
 	payloads = make([][]byte, len(msgs))
 	deduplicationKeys = make([]*string, len(msgs))
 	for i, msg := range msgs {
-		body, err := json.Marshal(msg.Payload)
+		body, err := marshalJSONB(msg.Payload)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1103,6 +1104,22 @@ func newJobArrays(jobs []newJob) (types, queues []string, payloads [][]byte, dep
 		dependents[i], signals[i] = n.dependent, n.signal
 	}
 	return types, queues, payloads, dependents, signals
+}
+
+// marshalJSONB marshals a payload, signal or output for a JSONB column and
+// leaves <, > and & as they are. json.Marshal sends each of them as a six-byte
+// escape such as <, which Postgres decodes again on input, so the stored
+// value is the same and only the parameter grows: an XML payload grows by at
+// least ten bytes per tag. The encoder ends the text with a newline, which
+// JSONB input ignores.
+func marshalJSONB(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func nullString(s string) *string {
