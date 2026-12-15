@@ -190,6 +190,33 @@ func TestBackoffWithFullJitter(t *testing.T) {
 	}
 }
 
+func TestBackoffWithFullJitterHighRetryAttempt(t *testing.T) {
+	// attempt 44 overflows int64 nanoseconds: 1ms * 2^44 no longer fits in
+	// a time.Duration. The conversion used to give a negative duration on
+	// amd64, which made rand.Int63n panic. Every delay must stay within
+	// [1ms, maxDelay] for any attempt count.
+	min := time.Millisecond
+	max := 2 * time.Millisecond
+
+	for attempt := 0; attempt <= 70; attempt++ {
+		delay := backoffWithFullJitter(attempt, min, max)
+		if delay < min || delay > max {
+			t.Fatalf("attempt %d: expected %v <= delay <= %v, got %v", attempt, min, max, delay)
+		}
+	}
+}
+
+func TestFullJitterBackoffNextDelayHighRetryCount(t *testing.T) {
+	backoff := NewFullJitterBackoff(time.Millisecond, 2*time.Millisecond)
+
+	for attempt := 0; attempt <= 70; attempt++ {
+		delay := backoff.NextDelay(attempt)
+		if delay < time.Millisecond || delay > 2*time.Millisecond {
+			t.Fatalf("attempt %d: expected 1ms <= delay <= 2ms, got %v", attempt, delay)
+		}
+	}
+}
+
 // Integration test: run a worker with a task that fails a couple of times
 // and then succeeds. Verify the handler was invoked the expected number
 // of times (retries + final success) when configured with MaxRetries

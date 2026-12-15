@@ -120,10 +120,23 @@ func backoffWithFullJitter(retryAttempt int, minDelay, maxDelay time.Duration) t
 	if minDelay <= 0 || maxDelay <= 0 {
 		return time.Millisecond
 	}
-	delay := time.Duration(float64(minDelay) * math.Pow(2, float64(retryAttempt)))
-	if delay > maxDelay {
-		delay = maxDelay
+	if retryAttempt < 0 {
+		retryAttempt = 0
 	}
+
+	// Clamp the exponential in floating point before converting it to a
+	// time.Duration. For large retry counts the product no longer fits in
+	// an int64, and the float64-to-int64 conversion overflows to a negative
+	// duration on amd64 (and saturates on arm64), which then panics in
+	// rand.Int63n.
+	delay := maxDelay
+	if scaled := float64(minDelay) * math.Pow(2, float64(retryAttempt)); scaled < float64(maxDelay) {
+		delay = time.Duration(scaled)
+	}
+	if delay < 1 {
+		delay = 1
+	}
+
 	jittered := time.Duration(rand.Int63n(int64(delay)))
 	if jittered < time.Millisecond {
 		return time.Millisecond
