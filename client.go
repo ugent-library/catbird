@@ -117,6 +117,26 @@ type newJob struct {
 	signal    bool
 }
 
+// maxDependencies is the largest number of other jobs one completion buffer can
+// hand a job added with EnqueueAfter: cb_jobs.dependencies is a SMALLINT. A
+// buffer past it used to make the completion's cast raise "smallint out of
+// range" and write nothing, so the worker retried the handler until the job
+// failed (#62).
+const maxDependencies = 32767
+
+// jobsWithoutDependency counts the jobs in a completion buffer that a job added
+// with EnqueueAfter waits for, which is what Complete writes into
+// cb_jobs.dependencies.
+func jobsWithoutDependency(jobs []newJob) int {
+	n := 0
+	for _, other := range jobs {
+		if !other.dependent {
+			n++
+		}
+	}
+	return n
+}
+
 // SetOutput records the job's output. Nothing is written here: the completion
 // writes the output in the statement that deletes the job row, so an output
 // cannot outlive an attempt that never finished. Call it and then either complete the
@@ -655,6 +675,9 @@ func enqueuePeriodic(ctx context.Context, db Conn, t *JobType, minute time.Time)
 func Complete(ctx context.Context, db Conn, job *Job) error {
 	if job.err != nil {
 		return job.err
+	}
+	if n := jobsWithoutDependency(job.newJobs); n > maxDependencies {
+		return fmt.Errorf("catbird: %d jobs in one completion buffer: a job added with EnqueueAfter waits for every other job in its buffer, and `dependencies` is a smallint, so one buffer can hand a waiting job at most %d of them", n, maxDependencies)
 	}
 	types, queues, payloads, dependents, signals := newJobArrays(job.newJobs)
 	var completed, woken int
