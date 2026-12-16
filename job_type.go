@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strconv"
 	"time"
 )
 
@@ -135,9 +136,24 @@ type Queue struct {
 	opts QueueOptions
 }
 
+// maxQueueNameBytes is the longest queue name Postgres accepts as a notify
+// channel. Every statement that wakes a queue notifies "cb_queue_" + name, and
+// a channel name of 64 bytes or more is refused with "channel name too long"
+// while LISTEN only truncates it, so a longer name would fail the first enqueue
+// and every wake after it. The prefix takes 9 bytes.
+const maxQueueNameBytes = 63 - len("cb_queue_")
+
 // NewQueue declares a queue. Nothing is written anywhere: the value is the
 // declaration, and only its name reaches a row.
+//
+// A name longer than 54 bytes panics here rather than failing on every
+// statement that wakes the queue: Postgres refuses the notify channel it
+// derives from the name, so the enqueue, the batch, the completion and the
+// signal would all write nothing.
 func NewQueue(name string, opts QueueOptions) *Queue {
+	if len(name) > maxQueueNameBytes {
+		panic("catbird: queue name " + name + " is " + strconv.Itoa(len(name)) + " bytes, longer than the " + strconv.Itoa(maxQueueNameBytes) + " a notify channel allows")
+	}
 	return &Queue{name: name, opts: opts.withDefaults()}
 }
 
